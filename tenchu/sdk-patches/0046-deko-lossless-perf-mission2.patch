@@ -1,0 +1,194 @@
+diff --git a/include/rex/x360/deko/render.h b/include/rex/x360/deko/render.h
+index 1111111..2222222 100644
+--- a/include/rex/x360/deko/render.h
++++ b/include/rex/x360/deko/render.h
+@@ -236,6 +236,7 @@ class RenderDk final : public DestinosNativos {
+                 uint32_t dx, uint32_t dy, const int32_t* modos_signo = nullptr, bool bytes_profundidad = false);
+   bool rop_sin_barrera_ = true;
+   bool copia3d_pendiente_ = false;
++  uint64_t ultima_copia3d_destino_ = 0;
+   uint64_t copias_3d_ = 0, barreras_fragmentos_ = 0;
+   DkShader fs_copia_color_{}, fs_copia_profundidad_{}, fs_copia_signo_{}, fs_bytes_profundidad_{};
+   bool fs_copia_color_valido_ = false, fs_copia_profundidad_valido_ = false, fs_copia_signo_valido_ = false,
+diff --git a/src/x360/deko/destinos.cpp b/src/x360/deko/destinos.cpp
+index 1111111..2222222 100644
+--- a/src/x360/deko/destinos.cpp
++++ b/src/x360/deko/destinos.cpp
+@@ -612,12 +612,14 @@ void RenderDk::AntesDe3D() {
+     transferencia_sin_barrera_ = false;
+     invalidar_zcull_ = false;
+     copia3d_pendiente_ = false;
++    ultima_copia3d_destino_ = 0;
+   } else if (copia3d_pendiente_) {
+     // A 3D copy: what it wrote is sampled from now on, and its source may be written (cleared, drawn on) next.
+     dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_Fragments,
+                     DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
+     ++barreras_fragmentos_;
+     copia3d_pendiente_ = false;
++    ultima_copia3d_destino_ = 0;
+     invalidar_zcull_ = false;
+   } else if (invalidar_zcull_) {
+     dkCmdBufBarrier(nucleo_.comandos(), DkBarrier_None, DkInvalidateFlags_Zcull);
+@@ -638,14 +640,25 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   }
+   AsegurarTrabajo();
+   EmitirCieloPendiente();  // the copy binds other targets
+-  const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
+-  if (!ubo) {
+-    return false;
+-  }
+   const int32_t desplazamiento[4] = {int32_t(x0) - int32_t(dx), int32_t(y0) - int32_t(dy), 0, 0};
+-  std::memcpy(ubo.cpu, desplazamiento, sizeof(desplazamiento));
+-  if (modos_signo) {
+-    std::memcpy(ubo.cpu + sizeof(desplazamiento), modos_signo, 4 * sizeof(int32_t));
++  DkGpuAddr ubo_gpu = 0;
++  const bool cero_sin_signo = !modos_signo && desplazamiento[0] == 0 && desplazamiento[1] == 0;
++  uint64_t ubo_ya = 0;
++  if (cero_sin_signo && dedupe_.Buscar(UINT64_C(0xC091A3D000000001), 256, 0xFEu, ubo_ya)) {
++    ubo_gpu = DkGpuAddr(ubo_ya);
++  } else {
++    const deko::Subida ubo = Reservar(256, DK_UNIFORM_BUF_ALIGNMENT);
++    if (!ubo) {
++      return false;
++    }
++    std::memcpy(ubo.cpu, desplazamiento, sizeof(desplazamiento));
++    if (modos_signo) {
++      std::memcpy(ubo.cpu + sizeof(desplazamiento), modos_signo, 4 * sizeof(int32_t));
++    }
++    ubo_gpu = ubo.gpu;
++    if (cero_sin_signo) {
++      dedupe_.Anotar(UINT64_C(0xC091A3D000000001), 256, 0xFEu, uint64_t(ubo_gpu));
++    }
+   }
+   const uint32_t ranura = VistaDe(origen, 0x688, z || bytes_profundidad ? 0 /* RRRR */ : 0x688);
+   const uint32_t ranura_estencil = bytes_profundidad ? VistaDe(origen, 0x688, 0, DkImageFormat_None, true) : 0;
+@@ -658,15 +672,17 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+     BarreraTransferencia();  // a copy engine transfer wrote what this reads (or reads what this writes)
+     transferencia_sin_barrera_ = false;
+     copia3d_pendiente_ = false;
++    ultima_copia3d_destino_ = 0;
+     rop_sin_barrera_ = false;
+   }
+-  if (rop_sin_barrera_ || copia3d_pendiente_) {
++  if (rop_sin_barrera_ || (copia3d_pendiente_ && origen.serie == ultima_copia3d_destino_)) {
+     // The source was drawn (or copied into) since the last barrier: its writes must reach the texture units.
+     dkCmdBufBarrier(cmd, DkBarrier_Fragments,
+                     DkInvalidateFlags_Image | (invalidar_zcull_ ? DkInvalidateFlags_Zcull : 0u));
+     ++barreras_fragmentos_;
+     rop_sin_barrera_ = false;
+     copia3d_pendiente_ = false;
++    ultima_copia3d_destino_ = 0;
+     invalidar_zcull_ = false;
+   }
+   DkImageView vista;
+@@ -710,7 +726,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+                                              : modos_signo       ? &fs_copia_signo_
+                                                                  : &fs_copia_color_};
+   dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
+-  dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo.gpu, 256);
++  dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, 0, ubo_gpu, 256);
+   dkCmdBufBindTexture(cmd, DkStage_Fragment, 0, dkMakeTextureHandle(ranura, 0));
+   if (bytes_profundidad) {
+     dkCmdBufBindTexture(cmd, DkStage_Fragment, 1, dkMakeTextureHandle(ranura_estencil, 0));
+@@ -718,6 +734,7 @@ bool RenderDk::Copiar3D(const ImagenDk& origen, uint32_t x0, uint32_t y0, uint32
+   dkCmdBufDraw(cmd, DkPrimitive_Triangles, 3, 1, 0, 0);
+   ++copias_3d_;
+   copia3d_pendiente_ = true;
++  ultima_copia3d_destino_ = destino.serie;
+   trabajo_3d_sin_barrera_ = true;  // for a copy engine transfer that comes next
+   OlvidarEstado();
+   return true;
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index 1111111..2222222 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1626,13 +1626,20 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   if (ps && ((control_color >> 3) & 0x1) && (control_color & 0x7) != 7) {
+     umbral_alfa = Flotante(r[gr::XE_GPU_REG_RB_ALPHA_REF]);
+     funcion_alfa = control_color & 0x7;
+-    // Match Xenia fuzzy_alpha_epsilon (1e-3f) so alpha >= 1.0f passes despite FP rounding.
+-    if (funcion_alfa == 4 || funcion_alfa == 6) {
+-      umbral_alfa -= 1e-3f;
+-    } else if (funcion_alfa == 1 || funcion_alfa == 3) {
+-      umbral_alfa += 1e-3f;
++    // GEQUAL 0.0 and LEQUAL 1.0 always pass on [0..1] UNORM outputs; skipping discard keeps Tegra Early-Z/ZCull active.
++    const bool alfa_siempre_pasa =
++        (funcion_alfa == 6 && umbral_alfa <= 0.0f) || (funcion_alfa == 3 && umbral_alfa >= 1.0f);
++    if (alfa_siempre_pasa) {
++      funcion_alfa = 7;
++    } else {
++      // Match Xenia fuzzy_alpha_epsilon (1e-3f) so alpha >= 1.0f passes despite FP rounding.
++      if (funcion_alfa == 4 || funcion_alfa == 6) {
++        umbral_alfa -= 1e-3f;
++      } else if (funcion_alfa == 1 || funcion_alfa == 3) {
++        umbral_alfa += 1e-3f;
++      }
++      especializacion |= 0x2 | ((funcion_alfa & 0x7u) << kSpecFuncionAlfaDesplazamiento);
+     }
+-    especializacion |= 0x2 | ((funcion_alfa & 0x7u) << kSpecFuncionAlfaDesplazamiento);
+   }
+   // nfsmw_nativo_sin_desenfoque: the race's final composite without its radial blur (the Vulkan path's
+   // composicion_sin_desenfoque; its texture side only feeds the lazy depth copies, which this backend has not).
+@@ -1942,25 +1949,26 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       bufers[b] = {s.gpu, dst_bytes};
+       continue;
+     }
++    // Check O(1) per-work dedupe first so shared static VBOs are not re-hashed by geometria_ on every draw.
++    const uint64_t direccion = uint64_t(reinterpret_cast<uintptr_t>(origen.datos));
++    uint64_t ya = 0;
++    if (dedupe_.Buscar(direccion, origen.bytes, uint32_t(origen.orden), ya)) {
++      bufers[b] = {DkGpuAddr(ya), origen.bytes};
++      continue;
++    }
+     // Kept from an earlier frame with the same content (or kept now, the second time it is seen unchanged).
+     if (geometria_.activo()) {
+       const deko::AlmacenGeometria::Resultado en_almacen = geometria_.Buscar(
+           origen.datos, origen.bytes, uint64_t(origen.orden), origen.bytes, [&](uint8_t* destino, uint32_t&, uint32_t&) {
+             CopiarVertices(TrabajoCopia{origen.datos, destino, origen.bytes / 4, origen.orden});
+           });
+       if (en_almacen.gpu) {
+         geometria_.Usar(en_almacen.entrada, trabajo_);
++        dedupe_.Anotar(direccion, origen.bytes, uint32_t(origen.orden), uint64_t(en_almacen.gpu));
+         bufers[b] = {en_almacen.gpu, origen.bytes};
+         continue;
+       }
+     }
+-    // The same guest range in the same order already copied in this work slot: bound again, not copied.
+-    const uint64_t direccion = uint64_t(reinterpret_cast<uintptr_t>(origen.datos));
+-    uint64_t ya = 0;
+-    if (dedupe_.Buscar(direccion, origen.bytes, uint32_t(origen.orden), ya)) {
+-      bufers[b] = {DkGpuAddr(ya), origen.bytes};
+-      continue;
+-    }
+     const deko::Subida s = nucleo_.Reservar(origen.bytes, 16);
+     if (!s) {
+       return Rechazar(13, "sin sitio en el anillo de subida");
+@@ -1990,21 +1998,22 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+       }
+       const uint8_t* datos = memoria_->TranslatePhysical(uint32_t(direccion));
+       const xenos::Endian orden = static_cast<xenos::Endian>(d1 & 0x3);
++      const uint64_t clave_datos = uint64_t(reinterpret_cast<uintptr_t>(datos));
+       DkGpuAddr gpu = 0;
+-      if (geometria_.activo()) {
++      uint64_t ya = 0;
++      if (dedupe_.Buscar(clave_datos, bytes, uint32_t(orden), ya)) {
++        gpu = DkGpuAddr(ya);
++      }
++      if (!gpu && geometria_.activo()) {
+         const deko::AlmacenGeometria::Resultado en_almacen = geometria_.Buscar(
+             datos, bytes, uint64_t(orden), bytes, [&](uint8_t* destino, uint32_t&, uint32_t&) {
+               CopiarVertices(TrabajoCopia{datos, destino, bytes / 4, orden});
+             });
+         if (en_almacen.gpu) {
+           geometria_.Usar(en_almacen.entrada, trabajo_);
++          dedupe_.Anotar(clave_datos, bytes, uint32_t(orden), uint64_t(en_almacen.gpu));
+           gpu = en_almacen.gpu;
+         }
+-      }
+-      const uint64_t clave_datos = uint64_t(reinterpret_cast<uintptr_t>(datos));
+-      uint64_t ya = 0;
+-      if (!gpu && dedupe_.Buscar(clave_datos, bytes, uint32_t(orden), ya)) {
+-        gpu = DkGpuAddr(ya);
+       }
+       if (!gpu) {
+         const deko::Subida s = nucleo_.Reservar(bytes, 16);
