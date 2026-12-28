@@ -100,16 +100,18 @@ std::vector<Fila>& Filas() {
                    static constexpr int32_t kMhz[] = {0, 384, 460};
                    REXCVAR_SET(tz_gpu_portatil_mhz, kMhz[i]);
                  }, true});
-    f.push_back({"RESOLUTION", "switch_escala_resolucion",
-                 {"360P", "432P", "480P", "540P", "600P", "648P", "720P"},
-                 {"50", "60", "67", "75", "83", "90", "100"},
-                 [] { return Cercano({50, 60, 67, 75, 83, 90, 100}, REXCVAR_GET(switch_escala_resolucion)); },
+    f.push_back({"RESOLUTION SCALE", "switch_escala_resolucion",
+                 {"50% (360P)", "60% (432P)", "67% (480P)", "75% (540P)", "80% (576P)", "85% (612P)", "90% (648P)", "100% (720P)"},
+                 {"50", "60", "67", "75", "80", "85", "90", "100"},
+                 [] { return Cercano({50, 60, 67, 75, 80, 85, 90, 100}, REXCVAR_GET(switch_escala_resolucion)); },
                  [](size_t i) {
-                   static constexpr int32_t kRes[] = {50, 60, 67, 75, 83, 90, 100};
+                   static constexpr int32_t kRes[] = {50, 60, 67, 75, 80, 85, 90, 100};
                    REXCVAR_SET(switch_escala_resolucion, kRes[i]);
                  }, true});
-    f.push_back({"FSR 1 UPSCALER", "switch_fsr1", {"OFF", "SOFT", "MEDIUM", "SHARP"}, {"0", "1", "2", "3"},
-                 [] { return Cercano({0, 1, 2, 3}, REXCVAR_GET(switch_fsr1)); },
+    f.push_back({"UPSCALER / CAS", "switch_fsr1",
+                 {"OFF", "FSR1 SOFT", "FSR1 MED", "FSR1 SHARP", "CAS SOFT", "CAS MED", "CAS SHARP"},
+                 {"0", "1", "2", "3", "4", "5", "6"},
+                 [] { return Cercano({0, 1, 2, 3, 4, 5, 6}, REXCVAR_GET(switch_fsr1)); },
                  [](size_t i) { REXCVAR_SET(switch_fsr1, int32_t(i)); }, false});
     f.push_back({"ANTI-ALIASING", "tz_fxaa", {"OFF", "FXAA"}, {"false", "true"},
                  [] { return size_t(REXCVAR_GET(tz_fxaa)); }, [](size_t i) { REXCVAR_SET(tz_fxaa, i == 1); }, false});

@@ -85,6 +85,7 @@ class TenchuApp : public rex::ReXApp {
     tz::menu::CargarOpciones();  // the options menu's saved choices, over tz.toml (before the cvars are final)
     DefaultFlag("input_vibracion", "true");
     DefaultFlag("input_vibracion_fuerza", "0.5");
+    DefaultFlag("nfsmw_dk_geometria_confianza", "2");
 #if !TZ_DEKO3D
     DefaultFlag("gpu_plugin", "xenos");
 #endif

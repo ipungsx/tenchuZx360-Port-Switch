@@ -1,0 +1,152 @@
+diff --git a/include/rex/x360/deko/geometria.h b/include/rex/x360/deko/geometria.h
+index 2a5d0af..3979d6d 100644
+--- a/include/rex/x360/deko/geometria.h
++++ b/include/rex/x360/deko/geometria.h
+@@ -134,6 +134,7 @@ class AlmacenGeometria {
+     uint32_t confirmadas = 0;      // checks in a row that found it unchanged (nfsmw_dk_geometria_confianza)
+     uint8_t fase = 0;              // the next phase its sampled check reads (rotates per entry)
+     bool fases_validas = false;    // fases[] describe the stored content (ranges of more than kFases lines)
++    bool sin_muestra = false;      // dynamic range that disagreed once: always hash whole
+     uint64_t fases[8] = {};        // the hash of each phase of its 64-byte lines (Huellas)
+   };
+ 
+diff --git a/src/ui/deko3d/presentador.cpp b/src/ui/deko3d/presentador.cpp
+index 491f94d..31bf851 100644
+--- a/src/ui/deko3d/presentador.cpp
++++ b/src/ui/deko3d/presentador.cpp
+@@ -24,7 +24,7 @@ REXCVAR_DECLARE(bool, switch_contador_fps);
+ // AMD FidelityFX FSR 1.0 (EASU + RCAS) in the deko3d presenter: 0 = off, 1 = soft, 2 = medium, 3 = sharp.
+ REXCVAR_DEFINE_INT32(switch_fsr1, 0, "UI/Switch",
+                      "AMD FidelityFX FSR 1.0 in the deko3d presenter: 0 = off, 1 = soft, 2 = medium, 3 = sharp")
+-    .range(0, 3);
++    .range(0, 6);
+ // The profiler's stack sampling (switch_perf.cpp), shown in the counter.
+ extern "C" bool RexSwitchPerfStacksActive(void);
+ 
+@@ -215,6 +215,37 @@ void main() {
+   o = vec4(clamp(col, 0.0, 1.0), 1.0);
+ }
+ )";
++// Single-pass AMD FidelityFX CAS (Contrast Adaptive Sharpening) over hardware bilinear sampling.
++constexpr char kFsCas[] = R"(#version 460
++layout(binding = 0) uniform sampler2D origen;
++layout(std140, binding = 0) uniform CasParams {
++  vec4 params;  // xy = inv tex size (1/w, 1/h), z = peak (-1/lerp(8,5,sharp)), w = uv clamp max x (unused, using uv_lim)
++  vec4 uv_lim;  // xy = max valid uv (u1, v1)
++} cas;
++layout(location = 0) in vec2 v_uv;
++layout(location = 0) out vec4 o;
++
++vec3 Tap(vec2 uv) {
++  return texture(origen, clamp(uv, vec2(0.0), cas.uv_lim.xy)).rgb;
++}
++
++void main() {
++  vec2 d = cas.params.xy;
++  vec3 b = Tap(v_uv + vec2( 0.0, -d.y));
++  vec3 l = Tap(v_uv + vec2(-d.x,  0.0));
++  vec3 e = Tap(v_uv);
++  vec3 r = Tap(v_uv + vec2( d.x,  0.0));
++  vec3 h = Tap(v_uv + vec2( 0.0,  d.y));
++
++  vec3 mn = min(min(min(b, l), min(r, h)), e);
++  vec3 mx = max(max(max(b, l), max(r, h)), e);
++  vec3 rcpM = 1.0 / max(mx, vec3(1e-5));
++  vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) * rcpM, 0.0, 1.0));
++  vec3 w = amp * cas.params.z;
++  vec3 col = (e + w * (b + l + r + h)) / (1.0 + 4.0 * w);
++  o = vec4(clamp(col, 0.0, 1.0), 1.0);
++}
++)";
+ // Dear ImGui's vertices: position in the drawer's coordinate space (y down), texture coordinate, RGBA8 color.
+ constexpr char kVsUi[] = R"(#version 460
+ layout(std140, binding = 0) uniform Proyeccion { vec4 escala_desplazamiento; } p;
+@@ -505,6 +536,7 @@ class PresentadorDeko3d final : public Presenter {
+     }
+     fsr_valido_ = CompilarPropio(proveedor_, nucleo_, fs_fsr_easu_, false, kFsFsrEasu, "presentador_fsr_easu") &&
+                   CompilarPropio(proveedor_, nucleo_, fs_fsr_rcas_, false, kFsFsrRcas, "presentador_fsr_rcas");
++    cas_valido_ = CompilarPropio(proveedor_, nucleo_, fs_cas_, false, kFsCas, "presentador_cas");
+     if (!fsr_valido_) {
+       REXLOG_WARN("[deko3d] presentador: FSR 1 no disponible (error al compilar los shaders); se usa bilineal");
+     }
+@@ -736,9 +768,34 @@ class PresentadorDeko3d final : public Presenter {
+         const float y1 = 1 - float(flujo.output_y + int32_t(salida_alto)) / float(alto) * 2;
+         const float u1 = float(propiedades.frontbuffer_width) / float(s.ancho);
+         const float v1 = float(propiedades.frontbuffer_height) / float(s.alto);
+-        const int32_t fsr_modo = fsr_valido_ ? std::clamp(REXCVAR_GET(switch_fsr1), 0, 3) : 0;
++        const int32_t raw_modo = std::clamp(REXCVAR_GET(switch_fsr1), 0, 6);
++        const bool modo_cas = raw_modo >= 4 && cas_valido_;
++        const int32_t fsr_modo = (!modo_cas && fsr_valido_ && raw_modo >= 1 && raw_modo <= 3) ? raw_modo : 0;
+         bool dibujado_fsr = false;
+-        if (fsr_modo > 0 && propiedades.frontbuffer_width > 0 && propiedades.frontbuffer_height > 0) {
++        if (modo_cas && s.ancho > 0 && s.alto > 0) {
++          static constexpr float kCasPeak[3] = {-1.0f / 8.0f, -1.0f / 6.5f, -1.0f / 5.0f};
++          const float cas_v[8] = {x0, y0, x1, y1, 0.0f, 0.0f, u1, v1};
++          const float cas_f[8] = {1.0f / float(s.ancho), 1.0f / float(s.alto), kCasPeak[raw_modo - 4], 0.0f,
++                                  u1, v1, 0.0f, 0.0f};
++          const Subida ubo_v = nucleo_.Reservar(sizeof(cas_v), DK_UNIFORM_BUF_ALIGNMENT);
++          const Subida ubo_f = nucleo_.Reservar(sizeof(cas_f), DK_UNIFORM_BUF_ALIGNMENT);
++          if (ubo_v && ubo_f) {
++            std::memcpy(ubo_v.cpu, cas_v, sizeof(cas_v));
++            std::memcpy(ubo_f.cpu, cas_f, sizeof(cas_f));
++            EstadoSinProfundidad(c, false);
++            dkCmdBufBindVtxAttribState(c, nullptr, 0);
++            dkCmdBufBindVtxBufferState(c, nullptr, 0);
++            const DkShader* par_cas[] = {&vs_, &fs_cas_};
++            dkCmdBufBindShaders(c, DkStageFlag_GraphicsMask, par_cas, 2);
++            dkCmdBufBindUniformBuffer(c, DkStage_Vertex, 0, ubo_v.gpu, sizeof(cas_v));
++            dkCmdBufBindUniformBuffer(c, DkStage_Fragment, 0, ubo_f.gpu, sizeof(cas_f));
++            const DkResHandle h = dkMakeTextureHandle(indice, 0);
++            dkCmdBufBindTextures(c, DkStage_Fragment, 0, &h, 1);
++            dkCmdBufDraw(c, DkPrimitive_TriangleStrip, 4, 1, 0, 0);
++            dibujado_fsr = true;
++          }
++        }
++        if (!dibujado_fsr && fsr_modo > 0 && propiedades.frontbuffer_width > 0 && propiedades.frontbuffer_height > 0) {
+           static constexpr float kNitidezFsr[4] = {0.0f, 0.5f, 0.70710678f, 0.87055056f};
+           const bool fsr_upscale =
+               salida_ancho > propiedades.frontbuffer_width || salida_alto > propiedades.frontbuffer_height;
+@@ -1005,7 +1062,8 @@ class PresentadorDeko3d final : public Presenter {
+   Nucleo nucleo_;  // the painting thread's
+   Presentacion cadena_;
+   NWindow* ventana_ = nullptr;
+-  DkShader vs_{}, fs_{}, fs_fsr_easu_{}, fs_fsr_rcas_{};
++  DkShader vs_{}, fs_{}, fs_fsr_easu_{}, fs_fsr_rcas_{}, fs_cas_{};
++  bool cas_valido_ = false;
+   bool fsr_valido_ = false;
+   ImagenSalida fsr_intermedia_{};
+   uint64_t trabajo_ = 0;
+diff --git a/src/x360/deko/geometria.cpp b/src/x360/deko/geometria.cpp
+index 97302bb..1e9391d 100644
+--- a/src/x360/deko/geometria.cpp
++++ b/src/x360/deko/geometria.cpp
+@@ -232,7 +232,7 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
+   // A stored range with its phase hashes: one eighth of its lines (rotating, so every line is read at least once
+   // every kFases frames) plus the first and the last. The guard: the first kMuestrasGuardia sampled checks also hash
+   // everything, and one disagreement switches sampling off.
+-  if (e.tam && e.fases_validas && muestreo_) {
++  if (e.tam && e.fases_validas && !e.sin_muestra && muestreo_) {
+     // Per entry, not from the frame: with checks only 1 frame in confianza, a frame-based phase would read only some
+     // of the phases.
+     const uint32_t fase = e.fase;
+@@ -260,10 +260,16 @@ AlmacenGeometria::Resultado AlmacenGeometria::Consultar(const uint8_t* datos, ui
+         return {&e, gpu_ + e.offset, e.vmin, e.vmax};
+       }
+       ++estadisticas_.desacuerdos;
+-      muestreo_ = false;
+-      Registro("[dk] geometria: la MUESTRA de un rango de %u bytes no vio un cambio que la huella completa si: se APAGA "
+-               "el muestreo (tras %llu comprobaciones por muestra)",
+-               bytes, static_cast<unsigned long long>(estadisticas_.muestreos));
++      e.sin_muestra = true;
++      e.fases_validas = false;
++      if (estadisticas_.desacuerdos >= 8) {
++        muestreo_ = false;
++      }
++      Registro("[dk] geometria: la MUESTRA de un rango de %u bytes no vio un cambio que la huella completa si: %s "
++               "(desacuerdo %llu tras %llu comprobaciones)",
++               bytes, muestreo_ ? "ese rango se comprueba siempre entero" : "se APAGA el muestreo",
++               static_cast<unsigned long long>(estadisticas_.desacuerdos),
++               static_cast<unsigned long long>(estadisticas_.muestreos));
+     }
+     // The sample changed (or disagreed): the whole path below decides.
+   }
