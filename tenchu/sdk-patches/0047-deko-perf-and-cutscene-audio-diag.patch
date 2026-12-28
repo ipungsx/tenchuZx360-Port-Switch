@@ -1,0 +1,123 @@
+diff --git a/src/audio/xma_context.cpp b/src/audio/xma_context.cpp
+index 5485a89..7f3b71f 100644
+--- a/src/audio/xma_context.cpp
++++ b/src/audio/xma_context.cpp
+@@ -475,6 +475,18 @@ bool XmaContext::Work() {
+     data.output_buffer_valid = 0;
+   }
+ 
++  if (data.error_status != 0 || (motivo_silencio == 3 && data.is_stereo)) {
++    static int cut_xma_err_logs = 0;
++    if (cut_xma_err_logs < 16) {
++      ++cut_xma_err_logs;
++      REXAPU_WARN("[cut-audio] XmaContext {} err={} motivo={} stereo={} sr={} in0={}/{} in1={}/{} roff={} written={}",
++                  id(), uint32_t(data.error_status), uint32_t(motivo_silencio), uint32_t(data.is_stereo),
++                  uint32_t(data.sample_rate), uint32_t(data.input_buffer_0_valid),
++                  uint32_t(data.input_buffer_0_packet_count), uint32_t(data.input_buffer_1_valid),
++                  uint32_t(data.input_buffer_1_packet_count), uint32_t(data.input_buffer_read_offset),
++                  output_bytes_written);
++    }
++  }
+   StoreContextMerged(data, initial_data, context_ptr);
+   AnotarProduccion(output_bytes_written != 0, motivo_silencio, data);  // Measurement only
+   return true;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+index 6e882de..c1e7614 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp
+@@ -181,6 +181,17 @@ u32 XMAInitializeContext_entry(mapped_void context_ptr, ppc_ptr_t<XMA_CONTEXT_IN
+   context.subframe_decode_count = context_init->subframe_decode_count;
+   context.is_stereo = context_init->channel_count >= 1;
+   context.sample_rate = context_init->sample_rate;
++  if (context.is_stereo || context.sample_rate == 2) {
++    static int cut_xma_logs = 0;
++    if (cut_xma_logs < 16) {
++      ++cut_xma_logs;
++      REXKRNL_INFO("[cut-audio] XMAInit ch={} sr={} sdc={} in0_pkts={} in1_pkts={} out_blks={} roff={} loop={}",
++                   uint32_t(context_init->channel_count), uint32_t(context_init->sample_rate),
++                   uint32_t(context_init->subframe_decode_count), uint32_t(context_init->input_buffer_0_packet_count),
++                   uint32_t(context_init->input_buffer_1_packet_count), uint32_t(context_init->output_buffer_block_count),
++                   uint32_t(context_init->input_buffer_read_offset), uint32_t(context_init->loop_data.loop_count));
++    }
++  }
+ 
+   context.loop_start = context_init->loop_data.loop_start;
+   context.loop_end = context_init->loop_data.loop_end;
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_io.cpp b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+index d8fac47..1242af7 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_io.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_io.cpp
+@@ -561,6 +561,19 @@ u32 NtCreateFile_entry(mapped_u32 handle_out, u32 desired_access,
+         NfsmwAnotarApertura(vfs_file->entry(), std::string(target_path));
+       }
+     }
++    {
++      static int cut_open_logs = 0;
++      if (cut_open_logs < 16) {
++        std::string low(target_path);
++        for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        if (low.find("cut.xwb") != std::string::npos || low.find("cut.xsb") != std::string::npos ||
++            low.find("kaiwa") != std::string::npos) {
++          ++cut_open_logs;
++          REXKRNL_INFO("[cut-audio] open '{}' sync={} opts={:#x} handle={:#x}", target_path, synchronous,
++                       uint32_t(create_options), uint32_t(handle));
++        }
++      }
++    }
+   }
+ 
+   if (io_status_block) {
+@@ -653,6 +666,20 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
+                           &bytes_read, apc_context.guest_address());
+       const uint64_t io_fin_us = AhoraUs();
+       AnotarLectura(io_fin_us - io_inicio_us, bytes_read, file->path(), desplazamiento);
++      {
++        static int cut_read_logs = 0;
++        if (cut_read_logs < 16) {
++          std::string low(file->path());
++          for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++          if (low.find("cut.xwb") != std::string::npos || low.find("cut.xsb") != std::string::npos ||
++              low.find("kaiwa") != std::string::npos) {
++            ++cut_read_logs;
++            REXKRNL_INFO("[cut-audio] read '{}' off={} len={} got={} st={:#x} sync={} ev={:#x} apc={:#x}",
++                         file->path(), desplazamiento, uint32_t(buffer_length), bytes_read, uint32_t(result),
++                         file->is_synchronous(), uint32_t(event_handle), apc_routine_ptr.guest_address());
++          }
++        }
++      }
+       QuizaResumenIo(io_fin_us);
+       if (io_status_block) {
+         io_status_block->status = result;
+diff --git a/src/x360/deko/dibujos.cpp b/src/x360/deko/dibujos.cpp
+index c72a5d3..0f085fa 100644
+--- a/src/x360/deko/dibujos.cpp
++++ b/src/x360/deko/dibujos.cpp
+@@ -1198,7 +1230,14 @@ bool RenderDk::Dibujar(const PeticionDibujo& p) {
+   // No color to write: the pixel shader only matters if it can discard or writes depth.
+   if (!mascaras && ps) {
+     const uint32_t control_color = r[gr::XE_GPU_REG_RB_COLORCONTROL];
+-    const bool prueba_alfa = ((control_color >> 3) & 0x1) && (control_color & 0x7) != 7;
++    const uint32_t funcion_alfa = control_color & 0x7;
++    bool prueba_alfa = ((control_color >> 3) & 0x1) && funcion_alfa != 7;
++    if (prueba_alfa) {
++      const float umbral_alfa = Flotante(r[gr::XE_GPU_REG_RB_ALPHA_REF]);
++      if ((funcion_alfa == 6 && umbral_alfa <= 0.0f) || (funcion_alfa == 3 && umbral_alfa >= 1.0f)) {
++        prueba_alfa = false;
++      }
++    }
+     const bool sin_ps_sin_color = REXCVAR_GET(nfsmw_nativo_sin_ps_sin_color);  // read each time: the game can switch it (ds2 safe mode)
+     if (!prueba_alfa && !ps->descarta && !(ps->salidas & 0x10)) {
+       if (sin_ps_sin_color) {
+diff --git a/src/x360/deko/texturas.cpp b/src/x360/deko/texturas.cpp
+index 0836212..79088de 100644
+--- a/src/x360/deko/texturas.cpp
++++ b/src/x360/deko/texturas.cpp
+@@ -957,7 +957,7 @@ uint32_t RenderDk::PrepararTextura(const uint32_t* f, uint16_t tipo_shader, uint
+       // sample would read more than half of their bytes.
+       const uint64_t bytes_completa = extension + extension_mips;
+       const uint64_t bytes_de_muestra = BytesMuestra(extension) + BytesMuestra(extension_mips);
+-      const bool con_muestra = muestreo_huellas_ > 0 && textura.con_contenido && textura.intervalo >= 4 &&
++      const bool con_muestra = muestreo_huellas_ > 0 && mosaico && textura.con_contenido && textura.intervalo >= 4 &&
+                                bytes_de_muestra * 2 <= bytes_completa &&
+                                (bases_sin_muestra_.empty() || !bases_sin_muestra_.count(uint32_t(base)));
+       const bool muestra_util = con_muestra && textura.intervalo >= 8 && textura.muestra_valida;
